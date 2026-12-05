@@ -137,7 +137,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 | | |
 |--|--|
 | **Status** | ❌ ERROR |
-| **Last run** | 2026-12-04 23:22:11 UTC |
+| **Last run** | 2026-12-05 13:31:20 UTC |
 | **Scraper** | HTTP |
 | **Catalog fetch** | playwright |
 | **Catalog rows parsed** | 0 |
@@ -148,7 +148,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 
 **Recent Errors:**
-- ⚠️ Scraping failed: Playwright catalog still invalid (25,035 bytes) — may be blocked
+- ⚠️ Scraping failed: Playwright catalog still invalid (24,262 bytes) — may be blocked
 
 
 ---
