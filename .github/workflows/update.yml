@@ -20,6 +20,7 @@ jobs:
       FIRMWARE_REGION: ${{ github.event.inputs.firmware_region || '' }}
     permissions:
       contents: write
+      issues: write
     outputs:
       new-firmwares: ${{ steps.changes.outputs.firmwares }}
 
@@ -196,3 +197,29 @@ jobs:
           rm -rf firmwares/
           git pull --rebase --autostash origin main
           git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git" "HEAD:refs/heads/${{ github.ref_name }}"
+
+      # One open issue while the catalog fetch is failing (one notification, not one per run);
+      # closed automatically once a run gets the catalog again.
+      - name: Alert if catalog fetch is failing
+        if: always() && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TITLE="Scraper: firmware catalog fetch failing"
+          ERR=$(python3 -c "import json; s=json.load(open('status.json')); e=[x for x in s.get('errors', []) if 'Scraping failed' in x]; print(e[0] if e else '')" 2>/dev/null || true)
+          OPEN=$(gh issue list --repo "${{ github.repository }}" --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          if [ -n "$ERR" ]; then
+            echo "::warning::$ERR"
+            if [ -z "$OPEN" ]; then
+              gh issue create --repo "${{ github.repository }}" --title "$TITLE" \
+                --body "The scheduled run could not load the Hikvision firmware catalog, so no new firmware is being archived.
+
+          Error: \`$ERR\`
+          First failing run: $RUN_URL
+
+          This issue closes itself when a run fetches the catalog again."
+            fi
+          elif [ -n "$OPEN" ]; then
+            gh issue close "$OPEN" --repo "${{ github.repository }}" --comment "Catalog fetch working again: $RUN_URL"
+          fi

@@ -759,6 +759,29 @@ def dumps_firmware_index(
     return raw
 
 
+def _keep_generated_at_if_unchanged(index: Dict[str, Any], path: Path) -> Dict[str, Any]:
+    """Reuse the old timestamp when nothing else changed.
+
+    Otherwise every run (even a failed scrape) rewrites the ~70 MiB index and
+    search data just to bump generated_at, adding a big blob to git history.
+    """
+    try:
+        old_bytes = path.read_bytes()
+        old_ts = json.loads(old_bytes).get('generated_at')
+    except (OSError, ValueError, AttributeError):
+        return index
+    if not old_ts:
+        return index
+    candidate = {**index, 'generated_at': old_ts}
+    try:
+        if dumps_firmware_index(candidate) == old_bytes:
+            logger.info('firmware_index.json unchanged; keeping generated_at %s', old_ts)
+            return candidate
+    except RuntimeError:
+        pass
+    return index
+
+
 def main():
     """Generate README and integration index files."""
     logger.info("Generating README...")
@@ -770,6 +793,7 @@ def main():
 
     logger.info("Generating firmware_index.json for integrations...")
     index = generate_firmware_index()
+    index = _keep_generated_at_if_unchanged(index, Path('firmware_index.json'))
     index_bytes = dumps_firmware_index(index)
     Path('firmware_index.json').write_bytes(index_bytes)
     logger.info(
