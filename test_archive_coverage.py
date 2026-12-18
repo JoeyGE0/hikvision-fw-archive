@@ -205,9 +205,9 @@ class TestUserCameraArchive(unittest.TestCase):
     """Regression: manual rows for user SKUs must index and offer safe updates."""
 
     USER_CAMERAS = [
-        ("DS-2CD2387G3-LIS2UY/S(L)(RB)", "5.8.10", "5.8.40", "S3000737666"),
-        ("DS-2CD2387G3-LIS2UY/SL", "5.8.10", "5.8.40", "S3000737666"),
-        ("DS-2CD2387G3-LIS2UY/SRB", "5.8.10", "5.8.40", "S3000737666"),
+        ("DS-2CD2387G3-LIS2UY/S(L)(RB)", "5.8.10", "5.8.40", "S3000754064"),
+        ("DS-2CD2387G3-LIS2UY/SL", "5.8.10", "5.8.40", "S3000754064"),
+        ("DS-2CD2387G3-LIS2UY/SRB", "5.8.10", "5.8.40", "S3000754064"),
         ("DS-2CD1383G2-LIUF", "5.8.5", "5.8.41", "S3000712595"),
         ("DS-2CD1383G2-LIUF/SL", "5.8.5", "5.8.41", "S3000712595"),
     ]
@@ -249,9 +249,13 @@ class TestUserCameraArchive(unittest.TestCase):
         with open("firmwares_live.json", encoding="utf-8") as f:
             live = json.load(f)
         bulk = live.get("DS-2CD1063G2-LIU(F)_IPC_G0_5.8.41", {})
-        self.assertEqual(bulk.get("filename"), "Firmware__V5.8.41_260401_S3000712568.zip")
+        # Hikvision republishes this shared package with new builds; check by its
+        # S-number rather than a fixed filename.
+        match = re.search(r"_(S\d+)\.zip$", bulk.get("filename") or "")
+        self.assertIsNotNone(match, bulk.get("filename"))
         state = simulate_ha_coordinator("DS-2CD1383G2-LIUF/SL", "5.8.5")
-        self.assertNotIn("S3000712568", state["download_url"] or "")
+        for build in {match.group(1), "S3000712568"}:
+            self.assertNotIn(build, state["download_url"] or "")
 
 
 class TestWorkflowFilterRemoved(unittest.TestCase):
