@@ -249,13 +249,12 @@ class TestUserCameraArchive(unittest.TestCase):
         with open("firmwares_live.json", encoding="utf-8") as f:
             live = json.load(f)
         bulk = live.get("DS-2CD1063G2-LIU(F)_IPC_G0_5.8.41", {})
-        # Hikvision republishes this shared package with new builds; check by its
-        # S-number rather than a fixed filename.
-        match = re.search(r"_(S\d+)\.zip$", bulk.get("filename") or "")
-        self.assertIsNotNone(match, bulk.get("filename"))
+        # Hikvision republishes this shared package with new builds (now 260714,
+        # whose Applied-to list does include the 1383). Only the original 260401
+        # 1063 build must never be offered to the 1383.
+        self.assertTrue(bulk.get("filename"), "1063 bulk row missing")
         state = simulate_ha_coordinator("DS-2CD1383G2-LIUF/SL", "5.8.5")
-        for build in {match.group(1), "S3000712568"}:
-            self.assertNotIn(build, state["download_url"] or "")
+        self.assertNotIn("S3000712568", state["download_url"] or "")
 
 
 class TestWorkflowFilterRemoved(unittest.TestCase):
