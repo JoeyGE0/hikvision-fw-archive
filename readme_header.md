@@ -151,6 +151,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ## Firmware list
 
-Collapsible sections per model and hardware line (newest firmware first within each section).
+The full list is **not embedded here** — it was several MB and made this page slow to load on GitHub. Browse and search it instead:
 
-Total: 0
+- 🔎 **Search UI:** [joeyge0.github.io/hikvision-fw-archive](https://joeyge0.github.io/hikvision-fw-archive/) — type a model number, pick the hardware line, download.
+- 🗃️ **Raw data:** [`firmware_index.json`](firmware_index.json) — machine-readable model → firmware map with direct download links.
+
+Total: 0 firmware records.
