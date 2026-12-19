@@ -1,10 +1,14 @@
 name: Auto update
 
 on:
-  schedule:
-    # Run twice daily at 4:20 AM and PM UTC
-    - cron: "20 4,16 * * *"
-  workflow_dispatch: # Allow manual triggering
+  # Scheduled runs are DISABLED: GitHub-hosted runners use datacenter IPs, which
+  # Tencent EdgeOne blocks on both the catalog page and assets.hikvision.com — even
+  # a real headful browser gets the challenge page (verified: run 50426826941). The
+  # fetch/download only works from a residential IP. Re-enable this cron only when
+  # this workflow runs on a self-hosted runner on a residential connection.
+  # schedule:
+  #   - cron: "20 4,16 * * *"
+  workflow_dispatch: # Manual trigger (use on a self-hosted/residential runner)
     inputs:
       firmware_region:
         description: "Force catalog region (en, us-en, ca-en, au-en, uk-en, eu-en). Leave blank to rotate."
