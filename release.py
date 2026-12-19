@@ -314,10 +314,13 @@ def generate_readme() -> str:
         
         firmware_sections.append(section)
     
-    # Combine header and firmware list
+    # The full firmware table is intentionally NOT embedded in README.md anymore:
+    # it was several MB and made the page slow on GitHub. It lives in the GitHub
+    # Pages search UI (docs/) and firmware_index.json instead — see the "Firmware
+    # list" section of readme_header.md. firmware_sections is still built above so
+    # total_count stays accurate, but it is not appended.
+    _ = firmware_sections  # intentionally unused
     readme_content = readme_header.replace('Total: 0', f'Total: {total_count}')
-    readme_content += '\n\n' + '\n'.join(firmware_sections)
-    
     return readme_content
 
 
