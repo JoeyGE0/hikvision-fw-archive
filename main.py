@@ -110,6 +110,30 @@ HTTP_HEADERS = {
 # Default: HTTP catalog parse (fast, reliable). Set USE_PLAYWRIGHT=1 to use legacy browser scraper.
 USE_HTTP_SCRAPER = os.environ.get('USE_PLAYWRIGHT', '').lower() not in ('1', 'true', 'yes')
 
+# Since 2025-11 the catalog page sits behind a Tencent EdgeOne JS bot-check
+# (gcaptcha.eo.gtimg.com). A bare HTTP GET and a *headless* browser both get the
+# ~25 KB challenge page instead of the catalog. A real (headful) browser executes
+# the challenge JS and gets through, so the Playwright fallback runs headful and
+# reads the rendered DOM. On a headless CI runner, wrap the run in xvfb-run so a
+# headful Chromium has a display (see .github/workflows/update.yml).
+# PLAYWRIGHT_HEADLESS=1 forces headless (will hit the challenge) for debugging.
+PLAYWRIGHT_HEADLESS = os.environ.get('PLAYWRIGHT_HEADLESS', '').lower() in ('1', 'true', 'yes')
+
+# Escape hatch that cannot be bot-blocked: point the scraper at a catalog page
+# saved by any real browser (Save Page As → full HTML, or document.documentElement
+# .outerHTML). Set CATALOG_HTML_FILE=/path/to/firmware.html and the scraper parses
+# that instead of fetching. Lets the archive be refreshed from a hand-captured page
+# whenever automated fetching is blocked.
+CATALOG_HTML_FILE = os.environ.get('CATALOG_HTML_FILE', '').strip()
+
+# Injected before any page script to make headful Chromium look less automated.
+STEALTH_INIT_JS = """
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
+Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+window.chrome = window.chrome || {runtime: {}};
+"""
+
 # GitHub repo info for releases sync
 GITHUB_REPO = "JoeyGE0/hikvision-fw-archive"
 GITHUB_API_BASE = "https://api.github.com/repos"
@@ -907,7 +931,15 @@ class HikvisionScraper:
         return None
 
     def fetch_catalog_html_playwright(self) -> str:
-        """Load full SSR catalog via browser context (GitHub Actions / blocked HTTP)."""
+        """Load full SSR catalog via a real (headful) browser that clears EdgeOne.
+
+        The catalog sits behind a Tencent EdgeOne JS challenge. A bare HTTP GET and
+        a headless browser both get the ~25 KB challenge page; a headful browser runs
+        the challenge JS and gets the real page. We navigate headful, wait for the
+        catalog markup to appear (challenge cleared), then read the rendered DOM —
+        NOT a follow-up API request, which carries none of the challenge state.
+        On a headless CI runner, run under xvfb-run so headful has a display.
+        """
         if not PLAYWRIGHT_AVAILABLE:
             raise RuntimeError(
                 'Catalog page blocked over HTTP and Playwright is not installed. '
@@ -915,48 +947,64 @@ class HikvisionScraper:
             )
         home_url = self.home_url
         firmware_url = self.firmware_url
+        headless = PLAYWRIGHT_HEADLESS
         logger.info(
             f'  → Fetching firmware catalog [{self._catalog_region}] '
-            f'(Playwright API request)...'
+            f'(Playwright, headless={headless})...'
         )
+        if headless:
+            logger.warning(
+                '  ⚠ PLAYWRIGHT_HEADLESS set — EdgeOne usually serves the challenge '
+                'page to headless browsers; expect this to fail.'
+            )
         t0 = time.time()
+        html = ''
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            browser = p.chromium.launch(
+                headless=headless,
+                args=[
+                    '--disable-blink-features=AutomationControlled',
+                    '--no-sandbox',
+                    '--disable-dev-shm-usage',
+                ],
+            )
             try:
-                context = browser.new_context(user_agent=HTTP_USER_AGENT)
+                context = browser.new_context(
+                    user_agent=HTTP_USER_AGENT,
+                    locale='en-US',
+                    viewport={'width': 1366, 'height': 900},
+                )
+                context.add_init_script(STEALTH_INIT_JS)
                 page = context.new_page()
+                # Hit the home page first so the EdgeOne cookie is set for the origin.
                 page.goto(home_url, wait_until='domcontentloaded', timeout=60_000)
-                page.wait_for_timeout(800)
+                page.wait_for_timeout(1200)
                 page.goto(firmware_url, wait_until='domcontentloaded', timeout=120_000)
-                page.wait_for_timeout(1500)
-                self.dismiss_page_overlays(page)
-                page.wait_for_timeout(500)
-
-                # Full ~13MB SSR HTML (page.content() is often only partial DOM).
-                req_headers = {**HTTP_HEADERS, 'Referer': firmware_url}
-                response = context.request.get(
-                    firmware_url,
-                    headers=req_headers,
-                    timeout=120_000,
-                )
-                html = response.text() if response.ok else ''
-                if self.catalog_html_looks_valid(html):
-                    logger.info(
-                        f'  ✓ Playwright API catalog ({len(html) / (1024 * 1024):.1f} MB) '
-                        f'in {time.time() - t0:.1f}s'
+                # Wait for the challenge to clear: catalog markup appears in the DOM.
+                try:
+                    page.wait_for_function(
+                        "() => document.documentElement.outerHTML.includes('firmware-collapse-')",
+                        timeout=90_000,
                     )
-                    return html
-
-                logger.warning(
-                    f'  ⚠ Playwright API response invalid ({len(html):,} bytes, '
-                    f'status {response.status}) — trying rendered DOM'
-                )
-                html = page.content()
+                except Exception:
+                    logger.warning(
+                        '  ⚠ Catalog markup did not appear in time — may still be on '
+                        'the EdgeOne challenge page'
+                    )
+                try:
+                    self.dismiss_page_overlays(page)
+                except Exception:
+                    pass
+                # Full ~24 MB SSR HTML. outerHTML is reliably complete; page.content()
+                # can return a truncated DOM on very large pages.
+                html = page.evaluate("() => document.documentElement.outerHTML")
             finally:
                 browser.close()
         if not self.catalog_html_looks_valid(html):
             raise RuntimeError(
-                f'Playwright catalog still invalid ({len(html):,} bytes) — may be blocked'
+                f'Playwright catalog invalid ({len(html):,} bytes) — EdgeOne bot-check '
+                f'likely not cleared. Run headful (xvfb-run on CI), or capture the page '
+                f'in a real browser and set CATALOG_HTML_FILE.'
             )
         logger.info(
             f'  ✓ Playwright DOM catalog ({len(html) / (1024 * 1024):.1f} MB) '
@@ -965,6 +1013,23 @@ class HikvisionScraper:
         return html
 
     def fetch_catalog_html(self) -> str:
+        # Escape hatch: parse a catalog page captured by a real browser. Cannot be
+        # bot-blocked, so it's the reliable fallback when EdgeOne blocks the fetch.
+        if CATALOG_HTML_FILE:
+            path = Path(CATALOG_HTML_FILE)
+            logger.info(f'  → Using local catalog HTML: {path}')
+            if not path.is_file():
+                raise RuntimeError(f'CATALOG_HTML_FILE not found: {path}')
+            html = path.read_text(encoding='utf-8', errors='replace')
+            if not self.catalog_html_looks_valid(html):
+                raise RuntimeError(
+                    f'CATALOG_HTML_FILE invalid ({len(html):,} bytes) — '
+                    f'save the full firmware catalog page (outerHTML) from a real browser'
+                )
+            self._catalog_fetch_method = 'local-file'
+            logger.info(f'  ✓ Local catalog HTML ({len(html) / (1024 * 1024):.1f} MB)')
+            return html
+
         # GitHub datacenter IPs are often blocked by requests; prefer Playwright there.
         on_ci = os.environ.get('GITHUB_ACTIONS', '').lower() == 'true'
         if on_ci and PLAYWRIGHT_AVAILABLE:
