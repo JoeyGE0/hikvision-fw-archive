@@ -61,5 +61,30 @@
     "notes": "https://assets.hikvision.com/prd/normal/all/files/202606/releasenote%5CNetwork_Camera-V5.8.32_260525_Release_Note-H13.pdf",
     "is_beta": false,
     "source": "manual"
+  },
+  "DS-2CD2387G3-LIS2UY/S(L)(RB)_IPC_G0_5.11.0": {
+    "device_id": 900238701,
+    "model": "DS-2CD2387G3-LIS2UY/S(L)(RB)",
+    "hardware_version": "IPC_G0",
+    "version": "5.11.0",
+    "date": "2026-11-23",
+    "download_url": "https://github.com/JoeyGE0/hikvision-fw-archive/releases/download/1797646371/Firmware__V5.11.0_261123_S3000768309.zip",
+    "filename": "Firmware__V5.11.0_261123_S3000768309.zip",
+    "supported_models": [
+      "DS-2CD2387G3-LIS2UY/S(L)(RB)",
+      "DS-2CD2387G3-LIS2UY/SL",
+      "DS-2CD2387G3-LIS2UY/SRB",
+      "DS-2CD2387G3-LIS2UY/SL(2.8MM)",
+      "DS-2CD2387G3-LIS2UY/SL(4MM)",
+      "DS-2CD2387G3-LIS2UY/SL(2.8MM)O-STD/BLACK",
+      "DS-2CD2387G3-LIS2UY/SRB(2.8MM)",
+      "DS-2CD2387G3-LIS2UY/SRB(4MM)",
+      "DS-2CD2387G3-LIS2UY/SRB(2.8MM)O-STDBLACK"
+    ],
+    "applied_to": "Applied to: DS-2CD2387G3-LIS2UY/SL, DS-2CD2387G3-LIS2UY/SRB, DS-2CD2387G3-LIS2UY/SL(2.8MM), DS-2CD2387G3-LIS2UY/SL(4MM), DS-2CD2387G3-LIS2UY/SL(2.8MM)O-STD/BLACK, DS-2CD2387G3-LIS2UY/SRB(2.8MM), DS-2CD2387G3-LIS2UY/SRB(4MM), DS-2CD2387G3-LIS2UY/SRB(2.8MM)O-STDBLACK",
+    "changes": "",
+    "notes": "https://assets.hikvision.com/prd/normal/all/files/202612/Network_Camera-V5.11.0_261123_Release_IPCE_G_H13.pdf",
+    "is_beta": false,
+    "source": "manual"
   }
 }
