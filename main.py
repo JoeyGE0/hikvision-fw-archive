@@ -174,6 +174,12 @@ class HikvisionScraper:
         self._priority_patterns: List[str] = []
         self._priority_one_shot = False
         self._release_filename_urls: Dict[str, str] = {}
+        # Lazily-opened persistent headful browser for downloading EdgeOne-gated
+        # assets (assets.hikvision.com now 403s plain requests). Shared across the
+        # whole run so the EdgeOne cookie from one home-page visit is reused.
+        self._dl_pw = None
+        self._dl_browser = None
+        self._dl_ctx = None
         self.status = {
             'last_run': None,
             'status': 'unknown',
@@ -1212,23 +1218,105 @@ class HikvisionScraper:
     def enrich_changes_from_notes_url(self, notes_url: str) -> str:
         return fetch_pdf_summary(notes_url, self.firmware_info, headers=HTTP_HEADERS)
 
+    def _ensure_download_browser(self):
+        """Open (once) a headful browser context whose EdgeOne cookie lets us
+        fetch assets.hikvision.com. Returns the BrowserContext, or None if
+        Playwright is unavailable."""
+        if self._dl_ctx is not None:
+            return self._dl_ctx
+        if not PLAYWRIGHT_AVAILABLE:
+            return None
+        logger.info('    → Opening browser for EdgeOne-gated downloads...')
+        self._dl_pw = sync_playwright().start()
+        self._dl_browser = self._dl_pw.chromium.launch(
+            headless=PLAYWRIGHT_HEADLESS,
+            args=[
+                '--disable-blink-features=AutomationControlled',
+                '--no-sandbox',
+                '--disable-dev-shm-usage',
+            ],
+        )
+        ctx = self._dl_browser.new_context(
+            user_agent=HTTP_USER_AGENT,
+            locale='en-US',
+            viewport={'width': 1366, 'height': 900},
+        )
+        ctx.add_init_script(STEALTH_INIT_JS)
+        page = ctx.new_page()
+        # Visit the site so EdgeOne runs its JS challenge and sets the cookie on
+        # the context; ctx.request.* then reuses it for the asset host.
+        try:
+            page.goto(self.home_url, wait_until='domcontentloaded', timeout=60_000)
+            page.wait_for_timeout(1500)
+        except Exception as err:
+            logger.warning(f'    ⚠ Download browser warm-up failed: {err}')
+        self._dl_ctx = ctx
+        return ctx
+
+    def _close_download_browser(self):
+        for closer in (
+            lambda: self._dl_browser and self._dl_browser.close(),
+            lambda: self._dl_pw and self._dl_pw.stop(),
+        ):
+            try:
+                closer()
+            except Exception:
+                pass
+        self._dl_pw = self._dl_browser = self._dl_ctx = None
+
+    def _browser_download(self, url: str, path: Path) -> int:
+        """Download via the headful browser context (reuses EdgeOne cookie)."""
+        ctx = self._ensure_download_browser()
+        if ctx is None:
+            raise RuntimeError(
+                'Asset blocked by EdgeOne and Playwright unavailable — '
+                'pip install playwright && playwright install chromium'
+            )
+        response = ctx.request.get(
+            url,
+            headers={'Referer': self.firmware_url},
+            timeout=600_000,
+        )
+        if not response.ok:
+            raise RuntimeError(f'Browser download HTTP {response.status}')
+        ctype = (response.headers.get('content-type') or '').lower()
+        if 'html' in ctype:
+            raise RuntimeError('Browser download returned HTML (EdgeOne challenge)')
+        body = response.body()
+        with open(path, 'wb') as handle:
+            handle.write(body)
+        return len(body)
+
     def download_firmware_http(self, url: str, filename: str) -> Path:
         firmware_dir = Path('firmwares')
         firmware_dir.mkdir(exist_ok=True)
         path = firmware_dir / filename
         logger.info(f'    ↓ Downloading {filename}...')
         t0 = time.time()
-        with requests.get(url, headers=HTTP_HEADERS, stream=True, timeout=600) as response:
-            response.raise_for_status()
-            content_type = (response.headers.get('content-type') or '').lower()
-            if 'html' in content_type:
-                raise RuntimeError('CDN returned HTML (check Referer)')
-            total = 0
-            with open(path, 'wb') as handle:
-                for chunk in response.iter_content(chunk_size=1024 * 256):
-                    if chunk:
-                        handle.write(chunk)
-                        total += len(chunk)
+        total = 0
+        # Try a plain HTTP download first (fast; works for GitHub release assets and
+        # any non-gated CDN). assets.hikvision.com is now behind EdgeOne and 403s a
+        # bare request, so on failure fall back to the browser context.
+        try:
+            with requests.get(
+                url, headers=HTTP_HEADERS, stream=True, timeout=600
+            ) as response:
+                response.raise_for_status()
+                content_type = (response.headers.get('content-type') or '').lower()
+                if 'html' in content_type:
+                    raise RuntimeError('CDN returned HTML (check Referer)')
+                with open(path, 'wb') as handle:
+                    for chunk in response.iter_content(chunk_size=1024 * 256):
+                        if chunk:
+                            handle.write(chunk)
+                            total += len(chunk)
+        except Exception as http_err:
+            logger.info(
+                f'    ⚠ Plain download failed ({http_err}); retrying via browser...'
+            )
+            path.unlink(missing_ok=True)
+            total = self._browser_download(url, path)
+
         if total < 10_000:
             path.unlink(missing_ok=True)
             raise RuntimeError(f'Download too small ({total} bytes)')
@@ -3013,6 +3101,7 @@ class HikvisionScraper:
                 except Exception as save_err:
                     logger.error(f"Failed to save data: {save_err}")
         finally:
+            self._close_download_browser()
             self.save_status()
             if (
                 self._priority_one_shot
@@ -3064,8 +3153,11 @@ def main():
             'notes': args.notes or '',
             'source': 'manual'
         }
-        scraper.process_firmware(fw_data)
-        scraper.save()
+        try:
+            scraper.process_firmware(fw_data)
+            scraper.save()
+        finally:
+            scraper._close_download_browser()
 
 
 if __name__ == '__main__':
