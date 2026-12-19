@@ -1,10 +1,14 @@
 name: Auto update
 
 on:
-  schedule:
-    # Run twice daily at 4:20 AM and PM UTC
-    - cron: "20 4,16 * * *"
-  workflow_dispatch: # Allow manual triggering
+  # Scheduled runs are DISABLED: GitHub-hosted runners use datacenter IPs, which
+  # Tencent EdgeOne blocks on both the catalog page and assets.hikvision.com — even
+  # a real headful browser gets the challenge page (verified: run 50426826941). The
+  # fetch/download only works from a residential IP. Re-enable this cron only when
+  # this workflow runs on a self-hosted runner on a residential connection.
+  # schedule:
+  #   - cron: "20 4,16 * * *"
+  workflow_dispatch: # Manual trigger (use on a self-hosted/residential runner)
     inputs:
       firmware_region:
         description: "Force catalog region (en, us-en, ca-en, au-en, uk-en, eu-en). Leave blank to rotate."
@@ -50,11 +54,17 @@ jobs:
           playwright install chromium
           playwright install-deps chromium
 
+      # EdgeOne's JS bot-check serves a challenge page to headless browsers, so the
+      # scraper runs a *headful* Chromium. xvfb gives it a virtual display on the
+      # headless runner.
+      - name: Install xvfb
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
       - name: Create local changes
         id: changes
         run: |
-          # Run scraper and capture output
-          SCRAPER_OUTPUT=$(python main.py scrape -g 2>&1)
+          # Run scraper under a virtual display so headful Chromium can clear EdgeOne.
+          SCRAPER_OUTPUT=$(xvfb-run -a python main.py scrape -g 2>&1)
 
           # Extract the JSON count from the last line
           OUTPUT=$(echo "$SCRAPER_OUTPUT" | tail -1)

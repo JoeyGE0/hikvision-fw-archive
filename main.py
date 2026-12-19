@@ -110,6 +110,30 @@ HTTP_HEADERS = {
 # Default: HTTP catalog parse (fast, reliable). Set USE_PLAYWRIGHT=1 to use legacy browser scraper.
 USE_HTTP_SCRAPER = os.environ.get('USE_PLAYWRIGHT', '').lower() not in ('1', 'true', 'yes')
 
+# Since 2025-11 the catalog page sits behind a Tencent EdgeOne JS bot-check
+# (gcaptcha.eo.gtimg.com). A bare HTTP GET and a *headless* browser both get the
+# ~25 KB challenge page instead of the catalog. A real (headful) browser executes
+# the challenge JS and gets through, so the Playwright fallback runs headful and
+# reads the rendered DOM. On a headless CI runner, wrap the run in xvfb-run so a
+# headful Chromium has a display (see .github/workflows/update.yml).
+# PLAYWRIGHT_HEADLESS=1 forces headless (will hit the challenge) for debugging.
+PLAYWRIGHT_HEADLESS = os.environ.get('PLAYWRIGHT_HEADLESS', '').lower() in ('1', 'true', 'yes')
+
+# Escape hatch that cannot be bot-blocked: point the scraper at a catalog page
+# saved by any real browser (Save Page As → full HTML, or document.documentElement
+# .outerHTML). Set CATALOG_HTML_FILE=/path/to/firmware.html and the scraper parses
+# that instead of fetching. Lets the archive be refreshed from a hand-captured page
+# whenever automated fetching is blocked.
+CATALOG_HTML_FILE = os.environ.get('CATALOG_HTML_FILE', '').strip()
+
+# Injected before any page script to make headful Chromium look less automated.
+STEALTH_INIT_JS = """
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
+Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+window.chrome = window.chrome || {runtime: {}};
+"""
+
 # GitHub repo info for releases sync
 GITHUB_REPO = "JoeyGE0/hikvision-fw-archive"
 GITHUB_API_BASE = "https://api.github.com/repos"
@@ -150,6 +174,12 @@ class HikvisionScraper:
         self._priority_patterns: List[str] = []
         self._priority_one_shot = False
         self._release_filename_urls: Dict[str, str] = {}
+        # Lazily-opened persistent headful browser for downloading EdgeOne-gated
+        # assets (assets.hikvision.com now 403s plain requests). Shared across the
+        # whole run so the EdgeOne cookie from one home-page visit is reused.
+        self._dl_pw = None
+        self._dl_browser = None
+        self._dl_ctx = None
         self.status = {
             'last_run': None,
             'status': 'unknown',
@@ -907,7 +937,15 @@ class HikvisionScraper:
         return None
 
     def fetch_catalog_html_playwright(self) -> str:
-        """Load full SSR catalog via browser context (GitHub Actions / blocked HTTP)."""
+        """Load full SSR catalog via a real (headful) browser that clears EdgeOne.
+
+        The catalog sits behind a Tencent EdgeOne JS challenge. A bare HTTP GET and
+        a headless browser both get the ~25 KB challenge page; a headful browser runs
+        the challenge JS and gets the real page. We navigate headful, wait for the
+        catalog markup to appear (challenge cleared), then read the rendered DOM —
+        NOT a follow-up API request, which carries none of the challenge state.
+        On a headless CI runner, run under xvfb-run so headful has a display.
+        """
         if not PLAYWRIGHT_AVAILABLE:
             raise RuntimeError(
                 'Catalog page blocked over HTTP and Playwright is not installed. '
@@ -915,48 +953,64 @@ class HikvisionScraper:
             )
         home_url = self.home_url
         firmware_url = self.firmware_url
+        headless = PLAYWRIGHT_HEADLESS
         logger.info(
             f'  → Fetching firmware catalog [{self._catalog_region}] '
-            f'(Playwright API request)...'
+            f'(Playwright, headless={headless})...'
         )
+        if headless:
+            logger.warning(
+                '  ⚠ PLAYWRIGHT_HEADLESS set — EdgeOne usually serves the challenge '
+                'page to headless browsers; expect this to fail.'
+            )
         t0 = time.time()
+        html = ''
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            browser = p.chromium.launch(
+                headless=headless,
+                args=[
+                    '--disable-blink-features=AutomationControlled',
+                    '--no-sandbox',
+                    '--disable-dev-shm-usage',
+                ],
+            )
             try:
-                context = browser.new_context(user_agent=HTTP_USER_AGENT)
+                context = browser.new_context(
+                    user_agent=HTTP_USER_AGENT,
+                    locale='en-US',
+                    viewport={'width': 1366, 'height': 900},
+                )
+                context.add_init_script(STEALTH_INIT_JS)
                 page = context.new_page()
+                # Hit the home page first so the EdgeOne cookie is set for the origin.
                 page.goto(home_url, wait_until='domcontentloaded', timeout=60_000)
-                page.wait_for_timeout(800)
+                page.wait_for_timeout(1200)
                 page.goto(firmware_url, wait_until='domcontentloaded', timeout=120_000)
-                page.wait_for_timeout(1500)
-                self.dismiss_page_overlays(page)
-                page.wait_for_timeout(500)
-
-                # Full ~13MB SSR HTML (page.content() is often only partial DOM).
-                req_headers = {**HTTP_HEADERS, 'Referer': firmware_url}
-                response = context.request.get(
-                    firmware_url,
-                    headers=req_headers,
-                    timeout=120_000,
-                )
-                html = response.text() if response.ok else ''
-                if self.catalog_html_looks_valid(html):
-                    logger.info(
-                        f'  ✓ Playwright API catalog ({len(html) / (1024 * 1024):.1f} MB) '
-                        f'in {time.time() - t0:.1f}s'
+                # Wait for the challenge to clear: catalog markup appears in the DOM.
+                try:
+                    page.wait_for_function(
+                        "() => document.documentElement.outerHTML.includes('firmware-collapse-')",
+                        timeout=90_000,
                     )
-                    return html
-
-                logger.warning(
-                    f'  ⚠ Playwright API response invalid ({len(html):,} bytes, '
-                    f'status {response.status}) — trying rendered DOM'
-                )
-                html = page.content()
+                except Exception:
+                    logger.warning(
+                        '  ⚠ Catalog markup did not appear in time — may still be on '
+                        'the EdgeOne challenge page'
+                    )
+                try:
+                    self.dismiss_page_overlays(page)
+                except Exception:
+                    pass
+                # Full ~24 MB SSR HTML. outerHTML is reliably complete; page.content()
+                # can return a truncated DOM on very large pages.
+                html = page.evaluate("() => document.documentElement.outerHTML")
             finally:
                 browser.close()
         if not self.catalog_html_looks_valid(html):
             raise RuntimeError(
-                f'Playwright catalog still invalid ({len(html):,} bytes) — may be blocked'
+                f'Playwright catalog invalid ({len(html):,} bytes) — EdgeOne bot-check '
+                f'likely not cleared. Run headful (xvfb-run on CI), or capture the page '
+                f'in a real browser and set CATALOG_HTML_FILE.'
             )
         logger.info(
             f'  ✓ Playwright DOM catalog ({len(html) / (1024 * 1024):.1f} MB) '
@@ -965,6 +1019,23 @@ class HikvisionScraper:
         return html
 
     def fetch_catalog_html(self) -> str:
+        # Escape hatch: parse a catalog page captured by a real browser. Cannot be
+        # bot-blocked, so it's the reliable fallback when EdgeOne blocks the fetch.
+        if CATALOG_HTML_FILE:
+            path = Path(CATALOG_HTML_FILE)
+            logger.info(f'  → Using local catalog HTML: {path}')
+            if not path.is_file():
+                raise RuntimeError(f'CATALOG_HTML_FILE not found: {path}')
+            html = path.read_text(encoding='utf-8', errors='replace')
+            if not self.catalog_html_looks_valid(html):
+                raise RuntimeError(
+                    f'CATALOG_HTML_FILE invalid ({len(html):,} bytes) — '
+                    f'save the full firmware catalog page (outerHTML) from a real browser'
+                )
+            self._catalog_fetch_method = 'local-file'
+            logger.info(f'  ✓ Local catalog HTML ({len(html) / (1024 * 1024):.1f} MB)')
+            return html
+
         # GitHub datacenter IPs are often blocked by requests; prefer Playwright there.
         on_ci = os.environ.get('GITHUB_ACTIONS', '').lower() == 'true'
         if on_ci and PLAYWRIGHT_AVAILABLE:
@@ -1147,23 +1218,105 @@ class HikvisionScraper:
     def enrich_changes_from_notes_url(self, notes_url: str) -> str:
         return fetch_pdf_summary(notes_url, self.firmware_info, headers=HTTP_HEADERS)
 
+    def _ensure_download_browser(self):
+        """Open (once) a headful browser context whose EdgeOne cookie lets us
+        fetch assets.hikvision.com. Returns the BrowserContext, or None if
+        Playwright is unavailable."""
+        if self._dl_ctx is not None:
+            return self._dl_ctx
+        if not PLAYWRIGHT_AVAILABLE:
+            return None
+        logger.info('    → Opening browser for EdgeOne-gated downloads...')
+        self._dl_pw = sync_playwright().start()
+        self._dl_browser = self._dl_pw.chromium.launch(
+            headless=PLAYWRIGHT_HEADLESS,
+            args=[
+                '--disable-blink-features=AutomationControlled',
+                '--no-sandbox',
+                '--disable-dev-shm-usage',
+            ],
+        )
+        ctx = self._dl_browser.new_context(
+            user_agent=HTTP_USER_AGENT,
+            locale='en-US',
+            viewport={'width': 1366, 'height': 900},
+        )
+        ctx.add_init_script(STEALTH_INIT_JS)
+        page = ctx.new_page()
+        # Visit the site so EdgeOne runs its JS challenge and sets the cookie on
+        # the context; ctx.request.* then reuses it for the asset host.
+        try:
+            page.goto(self.home_url, wait_until='domcontentloaded', timeout=60_000)
+            page.wait_for_timeout(1500)
+        except Exception as err:
+            logger.warning(f'    ⚠ Download browser warm-up failed: {err}')
+        self._dl_ctx = ctx
+        return ctx
+
+    def _close_download_browser(self):
+        for closer in (
+            lambda: self._dl_browser and self._dl_browser.close(),
+            lambda: self._dl_pw and self._dl_pw.stop(),
+        ):
+            try:
+                closer()
+            except Exception:
+                pass
+        self._dl_pw = self._dl_browser = self._dl_ctx = None
+
+    def _browser_download(self, url: str, path: Path) -> int:
+        """Download via the headful browser context (reuses EdgeOne cookie)."""
+        ctx = self._ensure_download_browser()
+        if ctx is None:
+            raise RuntimeError(
+                'Asset blocked by EdgeOne and Playwright unavailable — '
+                'pip install playwright && playwright install chromium'
+            )
+        response = ctx.request.get(
+            url,
+            headers={'Referer': self.firmware_url},
+            timeout=600_000,
+        )
+        if not response.ok:
+            raise RuntimeError(f'Browser download HTTP {response.status}')
+        ctype = (response.headers.get('content-type') or '').lower()
+        if 'html' in ctype:
+            raise RuntimeError('Browser download returned HTML (EdgeOne challenge)')
+        body = response.body()
+        with open(path, 'wb') as handle:
+            handle.write(body)
+        return len(body)
+
     def download_firmware_http(self, url: str, filename: str) -> Path:
         firmware_dir = Path('firmwares')
         firmware_dir.mkdir(exist_ok=True)
         path = firmware_dir / filename
         logger.info(f'    ↓ Downloading {filename}...')
         t0 = time.time()
-        with requests.get(url, headers=HTTP_HEADERS, stream=True, timeout=600) as response:
-            response.raise_for_status()
-            content_type = (response.headers.get('content-type') or '').lower()
-            if 'html' in content_type:
-                raise RuntimeError('CDN returned HTML (check Referer)')
-            total = 0
-            with open(path, 'wb') as handle:
-                for chunk in response.iter_content(chunk_size=1024 * 256):
-                    if chunk:
-                        handle.write(chunk)
-                        total += len(chunk)
+        total = 0
+        # Try a plain HTTP download first (fast; works for GitHub release assets and
+        # any non-gated CDN). assets.hikvision.com is now behind EdgeOne and 403s a
+        # bare request, so on failure fall back to the browser context.
+        try:
+            with requests.get(
+                url, headers=HTTP_HEADERS, stream=True, timeout=600
+            ) as response:
+                response.raise_for_status()
+                content_type = (response.headers.get('content-type') or '').lower()
+                if 'html' in content_type:
+                    raise RuntimeError('CDN returned HTML (check Referer)')
+                with open(path, 'wb') as handle:
+                    for chunk in response.iter_content(chunk_size=1024 * 256):
+                        if chunk:
+                            handle.write(chunk)
+                            total += len(chunk)
+        except Exception as http_err:
+            logger.info(
+                f'    ⚠ Plain download failed ({http_err}); retrying via browser...'
+            )
+            path.unlink(missing_ok=True)
+            total = self._browser_download(url, path)
+
         if total < 10_000:
             path.unlink(missing_ok=True)
             raise RuntimeError(f'Download too small ({total} bytes)')
@@ -2948,6 +3101,7 @@ class HikvisionScraper:
                 except Exception as save_err:
                     logger.error(f"Failed to save data: {save_err}")
         finally:
+            self._close_download_browser()
             self.save_status()
             if (
                 self._priority_one_shot
@@ -2999,8 +3153,11 @@ def main():
             'notes': args.notes or '',
             'source': 'manual'
         }
-        scraper.process_firmware(fw_data)
-        scraper.save()
+        try:
+            scraper.process_firmware(fw_data)
+            scraper.save()
+        finally:
+            scraper._close_download_browser()
 
 
 if __name__ == '__main__':
