@@ -423,6 +423,35 @@ def model_match_score(device: str, candidate: str) -> int:
     return 1_000 + min(len(device), len(candidate))
 
 
+_BUILD_CODE_RE = re.compile(r'V?\d+\.\d+\.\d+[_ ](\d{6})(?!\d)', re.I)
+
+
+def firmware_build_code(record: Dict[str, Any]) -> int:
+    """YYMMDD build stamp from the filename/URL (e.g. V5.8.41_260714 → 260714), or 0.
+
+    Hikvision republishes the same x.y.z with newer builds, so this breaks
+    version ties in favour of the newer build.
+    """
+    for field in ('filename', 'download_url'):
+        match = _BUILD_CODE_RE.search(str(record.get(field) or ''))
+        if match:
+            return int(match.group(1))
+    return 0
+
+
+_REGION_TAG_RE = re.compile(r'Firmware_([A-Za-z]+)_V\d', re.I)
+
+
+def firmware_is_regional(record: Dict[str, Any]) -> bool:
+    """True for region-tagged packages such as Firmware_Asia_V… or Firmware_Europe_V….
+
+    At the same version these rank below the generic package, so a newer
+    regional build of a sibling model doesn't replace a model's own firmware.
+    """
+    match = _REGION_TAG_RE.search(str(record.get('filename') or ''))
+    return bool(match) and match.group(1).lower() != 'en'
+
+
 def generate_firmware_index() -> Dict[str, Any]:
     """Build model → best firmware metadata index for integrations (e.g. Home Assistant)."""
     firmwares_live = load_json('firmwares_live.json')
@@ -445,6 +474,8 @@ def generate_firmware_index() -> Dict[str, Any]:
         records.sort(
             key=lambda r: (
                 parse_version(r.get('version', '0')),
+                not firmware_is_regional(r),
+                firmware_build_code(r),
                 model_match_score(model_key, r.get('model', '')),
             ),
             reverse=True,
@@ -458,6 +489,8 @@ def generate_firmware_index() -> Dict[str, Any]:
                 rows,
                 key=lambda r: (
                     parse_version(r.get('version', '0')),
+                    not firmware_is_regional(r),
+                    firmware_build_code(r),
                     model_match_score(model_key, r.get('model', '')),
                 ),
                 reverse=True,

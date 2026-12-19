@@ -208,8 +208,8 @@ class TestUserCameraArchive(unittest.TestCase):
         ("DS-2CD2387G3-LIS2UY/S(L)(RB)", "5.8.10", "5.8.40", "S3000754064"),
         ("DS-2CD2387G3-LIS2UY/SL", "5.8.10", "5.8.40", "S3000754064"),
         ("DS-2CD2387G3-LIS2UY/SRB", "5.8.10", "5.8.40", "S3000754064"),
-        ("DS-2CD1383G2-LIUF", "5.8.5", "5.8.41", "S3000712595"),
-        ("DS-2CD1383G2-LIUF/SL", "5.8.5", "5.8.41", "S3000712595"),
+        ("DS-2CD1383G2-LIUF", "5.8.5", "5.8.41", "S3000740074"),
+        ("DS-2CD1383G2-LIUF/SL", "5.8.5", "5.8.41", "S3000740074"),
     ]
 
     @unittest.skipUnless(os.path.exists("firmwares_manual.json"), "needs firmwares_manual.json")
@@ -267,3 +267,18 @@ class TestWorkflowFilterRemoved(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBuildCodeTieBreak(unittest.TestCase):
+    def test_build_code_from_filename(self):
+        from release import firmware_build_code
+        self.assertEqual(firmware_build_code({"filename": "Firmware__V5.8.41_260714_S3000740074.zip"}), 260714)
+        self.assertEqual(firmware_build_code({"download_url": "https://x/IPC_V5.5.800_220304.zip"}), 220304)
+        self.assertEqual(firmware_build_code({"filename": "digicap.dav"}), 0)
+
+    def test_regional_tag(self):
+        from release import firmware_is_regional
+        self.assertTrue(firmware_is_regional({"filename": "Firmware_Asia_V4.75.021_260325_S3000714234.zip"}))
+        self.assertFalse(firmware_is_regional({"filename": "Firmware_En_V4.75.021_260325_S1.zip"}))
+        self.assertFalse(firmware_is_regional({"filename": "Firmware__V5.8.41_260714_S3000740074.zip"}))
+
